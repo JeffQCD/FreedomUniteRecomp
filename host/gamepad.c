@@ -164,7 +164,13 @@ int mhfu_gamepad_start(void) {
     return 0;
 }
 
+extern int mhfu_window_menu_open(void);
+
 uint32_t mhfu_gamepad_read(uint8_t *ax, uint8_t *ay) {
+    static int no_pad = -1;
+    if (no_pad < 0) no_pad = getenv("MHFU_NOGAMEPAD") != NULL;
+    if (no_pad) return 0;
+    if (mhfu_window_menu_open()) { *ax = 128; *ay = 128; return 0; }
     const int s = SDL_GetAtomicInt(&g_stick);
     if (s >= 0) {
         *ax = (uint8_t)(s & 0xFF);

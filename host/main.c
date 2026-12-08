@@ -275,6 +275,7 @@ static void *watchdog(void *arg) {
 }
 
 static void start_watchdog(void) {
+    if (g_seconds <= 0) return;
 #ifdef _WIN32
     HANDLE h = CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
     if (h) CloseHandle(h);
@@ -797,7 +798,7 @@ int main(int argc, char **argv) {
         uint64_t now = psp_threadman_handovers();
         idle = (now == last) ? idle + 1 : 0;
         last = now;
-        if (difftime(time(NULL), start) >= g_seconds) break;
+        if (g_seconds > 0 && difftime(time(NULL), start) >= g_seconds) break;
     }
     if (psp_exit_requested()) printf("\nthe game asked to exit\n");
     else if (mhfu_window_closed()) printf("\nwindow closed\n");

@@ -2295,14 +2295,21 @@ void mhfu_window_combo_set(int slot, uint32_t bits) {
     SDL_SetAtomicInt(&g_combo_dirty, 1);                /* saved (and redrawn) by the SDL thread */
 }
 
+static SDL_AtomicInt g_menu_open_a;
+int mhfu_window_menu_open(void) { return SDL_GetAtomicInt(&g_menu_open_a); }
+
 static void menu_set(int open) {
     if (open == g_menu_open) return;
     /* Start from wherever the slide is now. */
     const uint64_t now = SDL_GetTicks(), done = now - g_menu_t0 >= MENU_MS ? MENU_MS : now - g_menu_t0;
     g_menu_t0 = now - (MENU_MS - done);
     g_menu_open = open;
+    SDL_SetAtomicInt(&g_menu_open_a, open ? 1 : 0);
     g_mdrag_on = 0;
-    if (open) touch_release_all();
+    if (open) {
+        touch_release_all();
+        if (g_msel < 0) g_msel = 0;
+    }
 }
 
 /* How far the sheet is in, 0..1; *moving while it slides. */
@@ -3264,6 +3271,62 @@ static void menu_touch(const SDL_Event *e, float px, float py, float w, float h)
     }
 }
 
+/* Gamepad navigation for the R3 overlay menu (KMSDRM / TV without mouse). */
+static void menu_gamepad_btn(int btn, float w, float h) {
+    if (btn == SDL_GAMEPAD_BUTTON_EAST) { menu_set(0); return; }
+    if (btn == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER || btn == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) {
+        const int d = (btn == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) ? 1 : -1;
+        g_mtab = (g_mtab + d + MENU_TABS) % MENU_TABS;
+        g_msel = 0;
+        g_menu_scroll = 0;
+        g_ach_sel = -1;
+        if (menu_on_ach()) { g_ach_at = 0; g_ach_seen = SDL_GetTicks(); }
+        return;
+    }
+    if (menu_on_ach()) {
+        const float step = h * 0.25f;
+        if (btn == SDL_GAMEPAD_BUTTON_DPAD_DOWN)
+            g_menu_scroll = fminf(g_menu_scroll + step, menu_max_scroll(w, h));
+        else if (btn == SDL_GAMEPAD_BUTTON_DPAD_UP)
+            g_menu_scroll = fmaxf(g_menu_scroll - step, 0.0f);
+        return;
+    }
+    const menu_tab *tab = menu_cur();
+    if (!tab || tab->n <= 0) return;
+    if (g_msel < 0 || g_msel >= tab->n) g_msel = 0;
+    const menu_geom g = menu_layout(w, h);
+    const int cols = g.cols > 0 ? g.cols : 1;
+    switch (btn) {
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+        if (g_msel > 0) g_msel--;
+        break;
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+        if (g_msel + 1 < tab->n) g_msel++;
+        break;
+    case SDL_GAMEPAD_BUTTON_DPAD_UP:
+        if (g_msel - cols >= 0) g_msel -= cols;
+        break;
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+        if (g_msel + cols < tab->n) g_msel += cols;
+        else g_msel = tab->n - 1;
+        break;
+    case SDL_GAMEPAD_BUTTON_SOUTH: /* A / Cross: toggle or step +1 */
+        menu_act(&tab->items[g_msel], 1);
+        return;
+    case SDL_GAMEPAD_BUTTON_WEST:  /* X / Square: step -1 */
+        menu_act(&tab->items[g_msel], -1);
+        return;
+    default:
+        return;
+    }
+    /* Keep highlighted card scrolled into view. */
+    float x, y, cw;
+    card_rect(&g, g_msel, cols, g.cardh, g.cy - g_menu_scroll, &x, &y, &cw);
+    if (y < g.cy) g_menu_scroll = fmaxf(g_menu_scroll - (g.cy - y), 0.0f);
+    else if (y + g.cardh > g.cy + g.ch)
+        g_menu_scroll = fminf(g_menu_scroll + (y + g.cardh - (g.cy + g.ch)), menu_max_scroll(w, h));
+}
+
 /* ---- toasts ------------------------------------------------------------------------ */
 
 #define TOAST_MAX   8
@@ -3682,6 +3745,15 @@ static int gl_init(void *user) {
     if (get_string)
         printf("window: %s context: %s on %s\n", g_gles ? "GLES" : "GL", (const char *)get_string(0x1F02 /* GL_VERSION */),
                (const char *)get_string(0x1F01 /* GL_RENDERER */));
+    {
+        int ww = 0, wh = 0, r = 0, g = 0, b = 0, d = 0;
+        SDL_GetWindowSizeInPixels(g_window, &ww, &wh);
+        SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &r);
+        SDL_GL_GetAttribute(SDL_GL_GREEN_SIZE, &g);
+        SDL_GL_GetAttribute(SDL_GL_BLUE_SIZE, &b);
+        SDL_GL_GetAttribute(SDL_GL_DEPTH_SIZE, &d);
+        printf("window: surface %dx%d (R%dG%dB%d D%d)\n", ww, wh, r, g, b, d);
+    }
     /* No vsync: the game paces itself, and a blocked swap would hold up the
      * frame after it. */
     SDL_GL_SetSwapInterval(0);
@@ -3721,9 +3793,16 @@ static void gl_swap(void *user) {
         }
     }
     /* With in-between frames (smooth 60), vsync: twice as many pictures at
-     * times of their own tore the picture every second or two (window.c). */
+     * times of their own tore the picture every second or two (window.c).
+     * MHFU_VSYNC=0 disables swap-interval blocking to avoid 16.9ms -> 33.3ms
+     * VSync cliff stalls on embedded KMSDRM GPUs. */
     static int vsync = -1;
-    const int want = psp_render_gl_interpolation();
+    static int vsync_env = -2;
+    if (vsync_env == -2) {
+        const char *e = getenv("MHFU_VSYNC");
+        vsync_env = (e && *e) ? (*e != '0' ? 1 : 0) : -1;
+    }
+    const int want = vsync_env >= 0 ? vsync_env : psp_render_gl_interpolation();
     if (want != vsync) { SDL_GL_SetSwapInterval(want); vsync = want; }
     if (!SDL_GL_SwapWindow(g_window)) SDL_SetAtomicInt(&g_remake, 1);
 }
@@ -3923,9 +4002,18 @@ static void make_window(void) {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     }
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
-    const int w = g_out_w > 0 ? g_out_w : PSP_W * g_scale, h = g_out_h > 0 ? g_out_h : PSP_H * g_scale;
+    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, g_gles ? 16 : 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, g_gles ? 0 : 8);
+    int w = g_out_w > 0 ? g_out_w : PSP_W * g_scale;
+    int h = g_out_h > 0 ? g_out_h : PSP_H * g_scale;
+    const SDL_DisplayMode *dm = NULL;
+    if (g_fullscreen && g_out_w <= 0) {
+        dm = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
+        if (dm && dm->w > 0 && dm->h > 0) { w = dm->w; h = dm->h; }
+    }
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #ifdef __ANDROID__
     flags |= SDL_WINDOW_FULLSCREEN;
@@ -3936,6 +4024,15 @@ static void make_window(void) {
     if (g_fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
     g_window = SDL_CreateWindow("MHFU (recompiled)", w, h, flags);
     if (g_window) {
+        if (g_fullscreen) {
+            SDL_DisplayMode chosen;
+            if (g_out_w > 0 && g_out_h > 0 &&
+                SDL_GetClosestFullscreenDisplayMode(SDL_GetDisplayForWindow(g_window), g_out_w, g_out_h, 60.0f, false, &chosen))
+                SDL_SetWindowFullscreenMode(g_window, &chosen);
+            else if (dm)
+                SDL_SetWindowFullscreenMode(g_window, dm);
+            SDL_HideCursor();
+        }
         g_ui = SDL_GetWindowDisplayScale(g_window);
         if (g_ui < 1) g_ui = 1;
         font_init();
@@ -4243,7 +4340,20 @@ int mhfu_window_main(int (*game)(int, char **), int argc, char **argv) {
                     }
                     break;
                 }
-                default:
+                default: {
+                    static int pad_start, pad_back;
+                    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+                        const int down = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+                        if (e.gbutton.button == SDL_GAMEPAD_BUTTON_START) pad_start = down;
+                        if (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK)  pad_back  = down;
+                        if (down && pad_start && pad_back) {
+                            if (g_on_close) g_on_close();
+                            quit = 1;
+                            break;
+                        }
+                    } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+                        pad_start = pad_back = 0;
+                    }
                     /* R3 (the right stick pressed; the PSP has none) opens the menu: on the
                      * Steam Deck a controller is always there and there is no F1. */
                     if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
@@ -4252,10 +4362,23 @@ int mhfu_window_main(int (*game)(int, char **), int argc, char **argv) {
                         moving = 1;
                         break;
                     }
+                    if (g_menu_open && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                        if (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) {
+                            if (g_on_close) g_on_close();
+                            quit = 1;
+                            break;
+                        }
+                        int ww = 0, wh = 0;
+                        if (g_window) SDL_GetWindowSizeInPixels(g_window, &ww, &wh);
+                        if (ww > 0 && wh > 0) menu_gamepad_btn(e.gbutton.button, (float)ww, (float)wh);
+                        moving = 1;
+                        break;
+                    }
                     mhfu_gamepad_event(&e);
                     /* With one connected the touch controls step aside (Automatic). */
                     if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) moving = 1;
                     break;
+                }
                 }
             } while (!quit && SDL_PollEvent(&e));
         }

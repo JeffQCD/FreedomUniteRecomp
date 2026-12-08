@@ -56,7 +56,7 @@ static long long wall_ns(void) {
 #ifdef _WIN32
     timespec_get(&ts, TIME_UTC);
 #else
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
 #endif
     return (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec;
 }
@@ -70,7 +70,16 @@ static void pace(void) {
     long long now = wall_ns();
     if (!next || now - next > 10 * FRAME_NS) next = now;
     next += FRAME_NS;
-    while (wall_ns() < next) psp_threadman_yield();
+    while ((now = wall_ns()) < next) {
+        psp_threadman_yield();
+#ifndef _WIN32
+        const long long rem = next - wall_ns();
+        if (rem > 1200000ll) {
+            struct timespec ts = { 0, rem > 3000000ll ? 1000000l : 500000l };
+            nanosleep(&ts, NULL);
+        }
+#endif
+    }
 }
 
 void mhfu_input_set_pacing(int on) { g_pacing = on; }
